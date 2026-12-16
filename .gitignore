@@ -1,0 +1,17 @@
+# 个人配置与日志（每人本地不同）
+config.json
+校准日志.txt
+错误日志.log
+*.log
+
+# 已删除的录制（个人内容）
+乐谱/已删除录制/
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
