@@ -34,12 +34,14 @@
 
 ## 下载与运行
 
-1. 在这个页面点绿色的 **Code** 按钮 → **Download ZIP**（或到 Releases 下载压缩包）。
+1. 在 [Releases](https://github.com/ninhua/RhythmUI/releases) 下载文件名以 `windows-x64.zip` 结尾的运行包。
 2. 把整个文件夹解压到一个可写目录（不要放在 `C:\Program Files` 下）。
 3. 先退出旧版本，进入游戏的琴键界面，再双击 `RhythmUI.exe`，在弹出的管理员权限确认中选「是」。
 4. 退出可以在选曲面板里点「退出」，或使用托盘菜单。
 
 运行环境：Windows 10 / 11 x64。压缩包里已自带 Python 运行时，**不需要**自己安装 Python。
+
+便携包的「乐谱」目录初始为空，可在应用中下载或导入谱面。
 
 ## 使用说明
 
