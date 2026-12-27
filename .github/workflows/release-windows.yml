@@ -97,6 +97,22 @@ jobs:
           if (Get-ChildItem -LiteralPath (Join-Path $app '乐谱') -File) {
             throw 'Unexpected packaged sheet.'
           }
+          $probe = Join-Path $extracted 'verify-tls.py'
+          @'
+          from pathlib import Path
+          import ssl
+
+          context = ssl.create_default_context()
+          assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+          assert context.cert_store_stats()["x509_ca"] > 0
+          Path(__file__).with_name("tls.ok").touch()
+          '@ | Set-Content -LiteralPath $probe -Encoding utf8
+          $tls = Start-Process -FilePath $pythonPath -ArgumentList '-B', ('"{0}"' -f $probe) -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
+          if ($tls.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $extracted 'tls.ok'))) {
+            throw 'The bundled Python could not initialize HTTPS certificate verification.'
+          }
+          Write-Host 'The bundled Python initialized HTTPS certificate and hostname verification.'
+
           $launcher = Start-Process -FilePath (Join-Path $app 'RhythmUI.exe') -WorkingDirectory $app -WindowStyle Hidden -PassThru
           $overlayProcess = $null
           try {
