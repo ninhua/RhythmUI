@@ -14,23 +14,67 @@ from urllib.request import Request, urlopen
 SITE = "https://bugu-tunes.yixiaojiu.top/"
 PUBLIC_ID = re.compile(r"[a-z0-9]{8}")
 USER_AGENT = "RhythmUI/1.0 (Bugu Tunes catalog)"
+CATALOG_FEEDS = ("client/v3/songs.json", "api/v3/songs")
+CATALOG_CACHE = Path(__file__).resolve().with_name("bugu-catalog-v3.json")
+CATALOG_LIMIT = 12_000_000
+
+
+def catalog_rows(songs):
+    rows = {}
+    for song in songs:
+        if not isinstance(song, dict):
+            continue
+        song_id = song.get("id")
+        title = song.get("title")
+        if not isinstance(song_id, str) or not PUBLIC_ID.fullmatch(song_id):
+            continue
+        if not isinstance(title, str) or not title.strip():
+            continue
+        if song.get("instrument", "recorder") != "recorder":
+            rows.pop(song_id, None)
+            continue
+        row = {"id": song_id, "title": title}
+        for key in ("subtitle", "author", "author_url"):
+            if isinstance(song.get(key), str):
+                row[key] = song[key]
+        for key in ("difficulty", "bpm"):
+            if type(song.get(key)) is int:
+                row[key] = song[key]
+        if isinstance(song.get("tags"), list):
+            row["tags"] = [tag for tag in song["tags"] if isinstance(tag, str)]
+        rows[song_id] = row
+    return list(rows.values())
+
+
+def catalog_songs(raw):
+    if len(raw) > CATALOG_LIMIT:
+        raise ValueError("目录文件过大")
+    data = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("songs"), list):
+        raise ValueError("目录缺少 songs 列表")
+    return data["songs"]
 
 
 def catalog():
-    request = Request(SITE, headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
-    with urlopen(request, timeout=12) as response:
-        page = response.read(12_000_000).decode("utf-8")
-    chunks = re.findall(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)', page)
-    data = ''.join(map(json.loads, chunks))
-    rows = {}
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r'\{"id":"[\w-]+","title":', data):
-        item, _ = decoder.raw_decode(data, match.start())
-        if "difficulty" in item and item.get("instrument") in (None, "$undefined", "recorder"):
-            rows[item["id"]] = item
-    if not rows:
-        raise ValueError("未找到竖笛目录，网站结构可能已更新")
-    return rows.values()
+    songs = []
+    for feed in CATALOG_FEEDS:
+        request = Request(SITE + feed, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urlopen(request, timeout=12) as response:
+            songs.extend(catalog_songs(response.read(CATALOG_LIMIT + 1)))
+    return catalog_rows(songs)
+
+
+def load_catalog_cache():
+    try:
+        with CATALOG_CACHE.open("rb") as stream:
+            return catalog_rows(catalog_songs(stream.read(CATALOG_LIMIT + 1)))
+    except FileNotFoundError:
+        return None
+
+
+def save_catalog_cache(rows):
+    raw = json.dumps({"songs": rows}, ensure_ascii=False).encode("utf-8")
+    write_atomic(CATALOG_CACHE, raw)
 
 
 class SongUnavailable(ValueError):
@@ -72,7 +116,7 @@ def download_filename(song):
     return f"{title or '布谷小调'} [{song['id']}].json"
 
 
-def save_download(path, raw):
+def write_atomic(path, raw):
     path = Path(path)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
@@ -173,6 +217,8 @@ def show(app):
     panel.pack(fill="both", expand=True)
     query = tk.StringVar(root)
     status = tk.StringVar(root)
+    search_status = tk.StringVar(root)
+    downloads_dir = Path(app._sheet_dir()) / "布谷小调下载"
     ttk.Label(panel, text="搜索曲名、作者、出处、标签或 ID").pack(anchor="w")
     entry = ttk.Entry(panel, textvariable=query)
     entry.pack(fill="x", pady=8)
@@ -185,6 +231,7 @@ def show(app):
     table.configure(yscrollcommand=bar.set)
     bar.pack(side="right", fill="y")
     table.pack(fill="both", expand=True)
+    ttk.Label(panel, textvariable=search_status).pack(anchor="w", pady=(8, 0))
     ttk.Label(panel, textvariable=status, wraplength=610).pack(anchor="w", pady=10)
     rows = []
     library = {}
@@ -192,6 +239,7 @@ def show(app):
     results = queue.Queue()
     downloads = queue.Queue()
     unavailable = set()
+    catalog_refreshing = False
     download_in_progress = False
 
     def selection_changed(*_):
@@ -202,8 +250,10 @@ def show(app):
         song_id = row.get("id")
         has_source = (isinstance(song_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]+", song_id)
                       and song_id not in unavailable)
-        can_download = has_source and PUBLIC_ID.fullmatch(song_id) and not download_in_progress
+        busy = catalog_refreshing or download_in_progress
+        can_download = has_source and PUBLIC_ID.fullmatch(song_id) and not busy
         download.config(state="normal" if can_download else "disabled")
+        refresh.config(state="disabled" if busy else "normal")
         source.config(state="normal" if has_source else "disabled")
         author = row.get("author")
         author_link.config(
@@ -231,8 +281,7 @@ def show(app):
                     values[0] = "〔可入库〕"+str(values[0])
                 table.insert("", "end", iid=key, values=values)
                 visible[key] = row
-        if combined:
-            status.set(f"匹配 {len(visible)} 首 · 已载入 {len(library)} 首本地谱 · 双击查看原站详情")
+        search_status.set(f"在线目录 {len(rows)} 首 · 匹配 {len(visible)} 首 · 已载入 {len(library)} 首本地谱")
 
     def fetch():
         try:
@@ -241,20 +290,35 @@ def show(app):
             results.put(str(exc))
 
     def poll():
+        nonlocal catalog_refreshing
         if results.empty():
             root.after(100, poll)
             return
         result = results.get()
-        refresh.config(state="normal")
+        catalog_refreshing = False
+        selection_changed()
         if isinstance(result, str):
-            status.set("目录加载失败，可继续导入本地文件。"+result)
+            if rows:
+                status.set("刷新失败，已保留本地目录。 " + result)
+            else:
+                status.set("目录加载失败，可继续导入本地文件。 " + result)
         else:
             unavailable.clear()
             rows[:] = result
             search()
+            try:
+                save_catalog_cache(rows)
+            except OSError as exc:
+                status.set("目录已刷新，但无法保存本地副本。 " + str(exc))
+            else:
+                status.set("目录已刷新并保存到本地。")
 
     def reload_catalog():
-        refresh.config(state="disabled")
+        nonlocal catalog_refreshing
+        if catalog_refreshing or download_in_progress:
+            return
+        catalog_refreshing = True
+        selection_changed()
         status.set("正在读取布谷小调目录…")
         threading.Thread(target=fetch, daemon=True).start()
         poll()
@@ -278,7 +342,7 @@ def show(app):
     def start_download():
         nonlocal download_in_progress
         selected = table.selection()
-        if not selected or download_in_progress:
+        if not selected or download_in_progress or catalog_refreshing:
             return
         song_id = visible.get(selected[0], {}).get("id")
         if not isinstance(song_id, str) or not PUBLIC_ID.fullmatch(song_id) or song_id in unavailable:
@@ -303,23 +367,22 @@ def show(app):
             try:
                 if isinstance(result, SongUnavailable):
                     unavailable.add(song_id)
-                    rows[:] = [row for row in rows if row["id"] != song_id]
+                    if any(row["id"] == song_id for row in rows):
+                        rows[:] = [row for row in rows if row["id"] != song_id]
+                        try:
+                            save_catalog_cache(rows)
+                        except OSError as exc:
+                            result = ValueError(f"{result} 无法更新本地目录。 {exc}")
                     search()
                 if isinstance(result, Exception):
                     status.set(str(result))
                     messagebox.showerror("下载失败", str(result), parent=root)
                     return
                 song, raw = result
-                path = filedialog.asksaveasfilename(
-                    parent=root, title="保存布谷小调竖笛谱",
-                    initialfile=download_filename(song), defaultextension=".json",
-                    filetypes=[("布谷小调 JSON", "*.json")],
-                )
-                if not path:
-                    status.set("已取消保存谱面。")
-                    return
-                save_download(path, raw)
-                status.set("已保存谱面。点击「导入 JSON/MIDI」即可加入曲库。")
+                downloads_dir.mkdir(parents=True, exist_ok=True)
+                filename = download_filename(song)
+                write_atomic(downloads_dir / filename, raw)
+                status.set(f"已保存到「乐谱/布谷小调下载」 · {filename}")
             except OSError as exc:
                 status.set("保存谱面失败。")
                 messagebox.showerror("保存失败", str(exc), parent=root)
@@ -387,7 +450,11 @@ def show(app):
             elif paste:
                 result = convert(root.clipboard_get(), choose)
             else:
-                path = filedialog.askopenfilename(parent=root, filetypes=[("布谷小调", "*.json *.mid *.midi"), ("所有文件", "*")])
+                initial_dir = {"initialdir": str(downloads_dir)} if downloads_dir.is_dir() else {}
+                path = filedialog.askopenfilename(
+                    parent=root, filetypes=[("布谷小调", "*.json *.mid *.midi"), ("所有文件", "*")],
+                    **initial_dir,
+                )
                 if not path:
                     return
                 path = Path(path)
@@ -448,5 +515,14 @@ def show(app):
     refresh.pack(side="left")
     for label, action in [("导入 JSON/MIDI",save),("粘贴 JSON",lambda: save(True)),("返回选曲",root.destroy)]:
         ttk.Button(panel, text=label, command=action).pack(side="left", padx=5)
-    reload_catalog()
+    try:
+        cached = load_catalog_cache()
+    except (OSError, ValueError, RecursionError):
+        cached = None
+    if cached is None:
+        reload_catalog()
+    else:
+        rows[:] = cached
+        search()
+        status.set("已加载本地目录。点击「刷新目录」获取最新曲目。")
     root.mainloop()

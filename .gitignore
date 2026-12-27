@@ -1,5 +1,6 @@
 # 个人配置与日志（每人本地不同）
 config.json
+bugu-catalog-v3.json
 校准日志.txt
 错误日志.log
 *.log
