@@ -17,6 +17,8 @@ USER_AGENT = "RhythmUI/1.0 (Bugu Tunes catalog)"
 CATALOG_FEEDS = ("client/v3/songs.json", "api/v3/songs")
 CATALOG_CACHE = Path(__file__).resolve().with_name("bugu-catalog-v3.json")
 CATALOG_LIMIT = 12_000_000
+DOWNLOAD_DIRECTORY = "布谷小调下载"
+DOWNLOAD_LIMIT = 2_000_000
 
 
 def catalog_rows(songs):
@@ -88,15 +90,14 @@ def download_song(song_id):
                       headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
         with urlopen(request, timeout=12) as response:
-            limit = 2_000_000
-            raw = response.read(limit + 1)
+            raw = response.read(DOWNLOAD_LIMIT + 1)
     except HTTPError as exc:
         if exc.code == 404:
             raise SongUnavailable("这首曲谱已下架或不可用。") from exc
         raise ValueError(f"布谷小调返回 HTTP {exc.code}，请稍后重试。") from exc
     except (URLError, OSError) as exc:
         raise ValueError("无法连接布谷小调，请检查网络后重试。") from exc
-    if len(raw) > limit:
+    if len(raw) > DOWNLOAD_LIMIT:
         raise ValueError("曲谱文件过大。")
     try:
         song = json.loads(raw.decode("utf-8"))
@@ -129,6 +130,59 @@ def write_atomic(path, raw):
             pending.unlink(missing_ok=True)
 
 
+def downloaded_songs(folder):
+    songs = {}
+    for path in sorted((Path(folder) / DOWNLOAD_DIRECTORY).glob("*.json")):
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(DOWNLOAD_LIMIT + 1)
+            if len(raw) > DOWNLOAD_LIMIT:
+                continue
+            song = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(song, dict) or song.get("instrument", "recorder") != "recorder":
+                continue
+            song_id = song.get("id")
+            if (isinstance(song_id, str) and PUBLIC_ID.fullmatch(song_id)
+                    and isinstance(song.get("title"), str)
+                    and isinstance(song.get("sheet"), str) and song["sheet"].strip()):
+                songs[song_id] = song
+        except (ValueError, OSError, RecursionError):
+            continue
+    return songs
+
+
+def store_arrangement(folder, chart):
+    title, text = chart
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    content = text.encode("utf-8")
+    for i in range(1, 10000):
+        name = title if i == 1 else f"{title} ({i})"
+        target = folder / (name + ".txt")
+        try:
+            stream = target.open("xb")
+        except FileExistsError:
+            if target.read_bytes().replace(b"\r\n", b"\n") != content:
+                continue
+        else:
+            try:
+                with stream:
+                    stream.write(content)
+            except OSError:
+                target.unlink(missing_ok=True)
+                raise
+        return name
+    raise ValueError("同名曲目过多")
+
+
+def restore_downloads(folder):
+    for song in downloaded_songs(folder).values():
+        try:
+            store_arrangement(folder, arrangement(song.get("title"), recorder_steps(song)))
+        except (ValueError, OSError):
+            continue
+
+
 def author_homepage(row):
     url = row.get("author_url")
     if not isinstance(url, str) or not row.get("author"):
@@ -159,6 +213,11 @@ def convert(raw, choose=None):
             raise ValueError("请选择一首竖笛谱")
     if isinstance(song, dict) and isinstance(song.get("song"), dict):
         song = song["song"]
+    steps = recorder_steps(song)
+    return arrangement(song.get("title"), steps)
+
+
+def recorder_steps(song):
     if not isinstance(song, dict) or not isinstance(song.get("sheet"), str):
         raise ValueError("请选择包含 sheet 字段的单曲 JSON")
     if song.get("instrument", "recorder") != "recorder":
@@ -179,7 +238,7 @@ def convert(raw, choose=None):
                 steps[-1][1] = end
             else:
                 steps.append([digit, end])
-    return arrangement(song.get("title"), steps)
+    return steps
 
 
 def arrangement(name, steps):
@@ -199,8 +258,112 @@ def arrangement(name, steps):
     return "布谷 · "+title.strip(" ."), "# RhythmUI arrangement 1\n# holds "+" ".join(holds)+"\n"+"".join(body)+"\n"
 
 
+def write_preview(path, song):
+    """Render up to 30 seconds of the selected local recorder score."""
+    from array import array
+    from math import sin, tau
+    import wave
+
+    steps = recorder_steps(song)
+    if not any(note != "0" for note, _ in steps):
+        raise ValueError("没有可试听的音符")
+    sample_rate = 22050
+    fade = sample_rate // 200
+    frequencies = (523.25, 587.33, 659.25, 698.46, 783.99, 880.0, 987.77)
+    previous = 0
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+        for note, end in steps:
+            end = min(end, 30000)
+            count = round(end * sample_rate / 1000) - round(previous * sample_rate / 1000)
+            if count <= 0:
+                raise ValueError("分拍过密，无法试听")
+            if note == "0":
+                audio.writeframesraw(b"\0\0" * count)
+            else:
+                phase = tau * frequencies[int(note) - 1] / sample_rate
+                samples = array("h", (
+                    int(8000 * sin(phase * i) * min(1, i / fade, (count - 1 - i) / fade))
+                    for i in range(count)
+                ))
+                audio.writeframesraw(samples.tobytes())
+            previous = end
+            if end == 30000:
+                break
+    return previous
+
+
+def style_catalog(root, ttk):
+    from PIL import Image, ImageDraw, ImageTk
+    from songbook import CREAM, HONEY, INK, LINE, MINT, MUTED, PAPER, TEAL
+
+    font = ("Microsoft YaHei UI", 10)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("Catalog.TFrame", background=CREAM)
+    style.configure("Catalog.Title.TLabel", background=CREAM, foreground=INK,
+                    font=("Microsoft YaHei UI", 20, "bold"))
+    style.configure("Catalog.Muted.TLabel", background=CREAM, foreground=MUTED, font=font)
+    style.configure("Catalog.Rule.TSeparator", background=LINE)
+    style.configure(
+        "Catalog.TEntry", font=font, padding=(12, 8), fieldbackground=PAPER,
+        foreground=INK, insertcolor=INK, bordercolor=LINE, lightcolor=PAPER, darkcolor=PAPER,
+    )
+    style.map("Catalog.TEntry", bordercolor=[("focus", TEAL)])
+    style.configure(
+        "Catalog.Treeview", background=PAPER, fieldbackground=PAPER, foreground=INK,
+        font=font, rowheight=max(32, round(25 * float(root.tk.call("tk", "scaling")))),
+        borderwidth=0, padding=0,
+    )
+    style.map("Catalog.Treeview", background=[("selected", MINT)], foreground=[("selected", TEAL)])
+    style.configure(
+        "Catalog.Treeview.Heading", font=("Microsoft YaHei UI", 10, "bold"),
+        background="#f3e8ce", foreground=INK, padding=(8, 8), relief="flat",
+    )
+    style.map("Catalog.Treeview.Heading", background=[("active", "#f3e8ce")])
+    style.configure(
+        "Catalog.Vertical.TScrollbar", background=TEAL, troughcolor="#f3e8ce",
+        bordercolor=PAPER, lightcolor=TEAL, darkcolor=TEAL, arrowcolor=PAPER,
+        relief="flat", arrowsize=10, borderwidth=0,
+    )
+    style.map("Catalog.Vertical.TScrollbar", background=[("active", "#338578")])
+
+    images = []
+    button_contents = style.layout("TButton")[0][1]["children"]
+    for name, colors, foreground in (
+        ("Action", ("#f3e8ce", "#f8eedb", "#f2cf81", HONEY), INK),
+        ("Primary", (TEAL, "#e9e2cf", "#19574e", "#338578"), CREAM),
+    ):
+        variants = []
+        for color in colors:
+            image = Image.new("RGBA", (38, 38))
+            ImageDraw.Draw(image).rounded_rectangle((0, 0, 37, 37), radius=18, fill=color)
+            variants.append(ImageTk.PhotoImage(image, master=root))
+        images.extend(variants)
+        normal, disabled, pressed, active = variants
+        element = f"Catalog.{name}.background"
+        style.element_create(
+            element, "image", normal, ("disabled", disabled), ("pressed", pressed),
+            ("active", active), border=18, padding=0, sticky="nsew",
+        )
+        name = f"Catalog.{name}.TButton"
+        style.layout(name, [(element, {"sticky": "nsew", "children": button_contents})])
+        style.configure(name, font=font, foreground=foreground, background=CREAM,
+                        padding=(15, 6), width=0, focusthickness=1)
+        style.map(name, foreground=[("disabled", MUTED)], background=[("disabled", CREAM)])
+
+    style.configure("Catalog.Link.TButton", font=font, foreground=TEAL, background=CREAM,
+                    lightcolor=CREAM, darkcolor=CREAM, bordercolor=CREAM, padding=(7, 2))
+    style.map("Catalog.Link.TButton", foreground=[("disabled", MUTED)],
+              background=[("active", MINT)], relief=[("pressed", "flat")])
+    return images
+
+
 def show(app):
     import encore
+    import winsound
+    from songbook import CREAM, HONEY, INK, LINE, MINT, PAPER, TEAL
+
     base = Path(__file__).resolve().parent
     lib = str(base/"随心弹")
     if lib not in sys.path:
@@ -212,28 +375,90 @@ def show(app):
 
     root = tk.Tk()
     root.title("在线曲库 · 布谷小调 · 竖笛")
-    root.geometry("820x500")
-    panel = ttk.Frame(root, padding=16)
-    panel.pack(fill="both", expand=True)
+    root.geometry("860x610")
+    root.minsize(690, 480)
+    root.configure(background=LINE)
+    root.catalog_images = style_catalog(root, ttk)
+    icon_path = base / "assets" / "icon.png"
+    if icon_path.is_file():
+        icon = tk.PhotoImage(master=root, file=icon_path)
+        root.iconphoto(True, icon)
+    panel = ttk.Frame(root, padding=(22, 18), style="Catalog.TFrame")
+    panel.pack(fill="both", expand=True, padx=5, pady=5)
+    panel.columnconfigure(0, weight=1)
+    panel.rowconfigure(2, weight=1)
     query = tk.StringVar(root)
     status = tk.StringVar(root)
     search_status = tk.StringVar(root)
-    downloads_dir = Path(app._sheet_dir()) / "布谷小调下载"
-    ttk.Label(panel, text="搜索曲名、作者、出处、标签或 ID").pack(anchor="w")
-    entry = ttk.Entry(panel, textvariable=query)
-    entry.pack(fill="x", pady=8)
+    sheet_dir = Path(app._sheet_dir())
+    downloads_dir = sheet_dir / DOWNLOAD_DIRECTORY
+
+    heading = ttk.Frame(panel, style="Catalog.TFrame")
+    heading.grid(row=0, column=0, sticky="ew", pady=(0, 16))
+    badge = tk.Canvas(heading, width=44, height=44, background=CREAM, highlightthickness=0)
+    badge.create_oval(1, 1, 43, 43, fill=TEAL, outline="")
+    badge.create_text(22, 21, text="♫", font=("Segoe UI Symbol", 18, "bold"), fill=HONEY)
+    badge.pack(side="left", padx=(0, 12))
+    titles = ttk.Frame(heading, style="Catalog.TFrame")
+    titles.pack(side="left")
+    ttk.Label(titles, text="在线曲库", style="Catalog.Title.TLabel").pack(anchor="w")
+    ttk.Label(titles, text="布谷小调 · 竖笛", style="Catalog.Muted.TLabel").pack(anchor="w")
+    ttk.Button(heading, text="返回选曲", command=root.destroy, style="Catalog.Action.TButton").pack(side="right")
+
+    search_bar = ttk.Frame(panel, style="Catalog.TFrame")
+    search_bar.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+    search_bar.columnconfigure(0, weight=1)
+    ttk.Label(search_bar, text="搜索曲名、作者、出处、标签或 ID", style="Catalog.Muted.TLabel").grid(
+        row=0, column=0, sticky="w", pady=(0, 5),
+    )
+    entry = ttk.Entry(search_bar, textvariable=query, style="Catalog.TEntry")
+    entry.grid(row=1, column=0, sticky="ew", padx=(0, 10))
     entry.focus_set()
-    table = ttk.Treeview(panel, columns=("title","author","difficulty","bpm"), show="headings", selectmode="browse")
-    for key, label, width in zip(table["columns"], ("曲名","作者","难度","BPM"), (300,170,70,70)):
-        table.heading(key, text=label)
-        table.column(key, width=width)
-    bar = ttk.Scrollbar(panel, command=table.yview)
+
+    list_panel = tk.Frame(panel, background=LINE, padx=1, pady=1)
+    list_panel.grid(row=2, column=0, sticky="nsew")
+    list_panel.rowconfigure(0, weight=1)
+    list_panel.columnconfigure(0, weight=1)
+    table = ttk.Treeview(list_panel, columns=("title", "author", "difficulty", "bpm"),
+                         show="headings", selectmode="browse", style="Catalog.Treeview")
+    for key, label, width, anchor in (
+        ("title", "曲名", 320, "w"), ("author", "整理者", 155, "w"),
+        ("difficulty", "难度", 75, "center"), ("bpm", "BPM", 72, "center"),
+    ):
+        table.heading(key, text=label, anchor=anchor)
+        table.column(key, width=width, minwidth=width // 2, anchor=anchor, stretch=key == "title")
+    table.tag_configure("alternate", background="#fcf5e3")
+    table.tag_configure("local", foreground=TEAL)
+    bar = ttk.Scrollbar(list_panel, command=table.yview, style="Catalog.Vertical.TScrollbar")
     table.configure(yscrollcommand=bar.set)
-    bar.pack(side="right", fill="y")
-    table.pack(fill="both", expand=True)
-    ttk.Label(panel, textvariable=search_status).pack(anchor="w", pady=(8, 0))
-    ttk.Label(panel, textvariable=status, wraplength=610).pack(anchor="w", pady=10)
+    table.grid(row=0, column=0, sticky="nsew")
+    bar.grid(row=0, column=1, sticky="ns")
+    empty = tk.Label(table, text="没有匹配的竖笛谱", background=PAPER, foreground=INK,
+                     font=("Microsoft YaHei UI", 11))
+
+    details = ttk.Frame(panel, style="Catalog.TFrame")
+    details.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+    details.columnconfigure(0, weight=1)
+    ttk.Label(details, textvariable=search_status, style="Catalog.Muted.TLabel").grid(row=0, column=0, sticky="w")
+    notice = ttk.Label(panel, textvariable=status, style="Catalog.Muted.TLabel", wraplength=620)
+    notice.grid(row=4, column=0, sticky="ew", pady=(3, 9))
+    ttk.Separator(panel, style="Catalog.Rule.TSeparator").grid(row=5, column=0, sticky="ew")
+    footer = ttk.Frame(panel, style="Catalog.TFrame")
+    footer.grid(row=6, column=0, sticky="ew", pady=(11, 0))
+    footer.columnconfigure(0, weight=1)
+    import_actions = ttk.Frame(footer, style="Catalog.TFrame")
+    song_actions = ttk.Frame(footer, style="Catalog.TFrame")
+    import_actions.grid(row=0, column=0, sticky="w")
+    song_actions.grid(row=0, column=1, sticky="e")
+
+    def layout_footer(event):
+        compact = event.width < import_actions.winfo_reqwidth() + song_actions.winfo_reqwidth() + 12
+        song_actions.grid_configure(row=int(compact), column=int(not compact), pady=(7 if compact else 0, 0))
+
+    footer.bind("<Configure>", layout_footer)
+    panel.bind("<Configure>", lambda event: notice.configure(wraplength=max(200, event.width - 48)))
     rows = []
+    downloaded = downloaded_songs(sheet_dir)
     library = {}
     visible = {}
     results = queue.Queue()
@@ -241,6 +466,8 @@ def show(app):
     unavailable = set()
     catalog_refreshing = False
     download_in_progress = False
+    preview_path = None
+    preview_timer = None
 
     def selection_changed(*_):
         selected = table.selection()
@@ -255,33 +482,52 @@ def show(app):
         download.config(state="normal" if can_download else "disabled")
         refresh.config(state="disabled" if busy else "normal")
         source.config(state="normal" if has_source else "disabled")
-        author = row.get("author")
-        author_link.config(
-            text=f"整理者 · {author}" if author else "整理者",
-            state="normal" if author_homepage(row) else "disabled",
-        )
-        if author:
+        can_preview = preview_path or has_source or (selected and (
+            selected[0] in downloaded or selected[0] in library
+        ))
+        preview.config(text="停止试听" if preview_path else "试听",
+                       state="normal" if can_preview else "disabled")
+        if author_homepage(row):
+            author = str(row["author"])
+            label = author if len(author) <= 12 else author[:12] + "…"
+            author_link.config(text=f"整理者 · {label}")
             author_link.grid()
         else:
             author_link.grid_remove()
 
     def search(*_):
+        selected = table.selection()
         table.delete(*table.get_children())
         visible.clear()
-        selection_changed()
         terms = query.get().casefold().split()
         combined = {row["id"]: row for row in rows}
-        for key, song in library.items():
+        for key, song in {**downloaded, **library}.items():
             combined[key] = {**combined.get(key, {}), **song}
         for key, row in combined.items():
             fields = ' '.join(str(row.get(k,'')) for k in ('title','subtitle','author','tags','id')).casefold()
             if all(term in fields for term in terms):
                 values = [row.get(k,'') for k in table["columns"]]
-                if key in library:
-                    values[0] = "〔可入库〕"+str(values[0])
-                table.insert("", "end", iid=key, values=values)
+                if key in downloaded:
+                    values[0] = "〔已下载〕" + str(values[0])
+                elif key in library:
+                    values[0] = "〔本地合集〕" + str(values[0])
+                tags = []
+                if len(visible) % 2:
+                    tags.append("alternate")
+                if key in library or key in downloaded:
+                    tags.append("local")
+                table.insert("", "end", iid=key, values=values, tags=tags)
                 visible[key] = row
-        search_status.set(f"在线目录 {len(rows)} 首 · 匹配 {len(visible)} 首 · 已载入 {len(library)} 首本地谱")
+        if terms and not visible:
+            empty.place(relx=.5, rely=.5, anchor="center")
+        else:
+            empty.place_forget()
+        if selected and selected[0] in visible:
+            table.selection_set(selected[0])
+        selection_changed()
+        search_status.set(
+            f"竖笛目录 {len(rows)} 首 · 匹配 {len(visible)} 首 · 已下载 {len(downloaded)} 首 · 合集 {len(library)} 首"
+        )
 
     def fetch():
         try:
@@ -339,6 +585,55 @@ def show(app):
             if url:
                 os.startfile(url)
 
+    def stop_preview(update_controls=True):
+        nonlocal preview_path, preview_timer
+        if preview_path is None:
+            return
+        winsound.PlaySound(None, 0)
+        preview_path.unlink(missing_ok=True)
+        preview_path = None
+        if update_controls:
+            root.after_cancel(preview_timer)
+            selection_changed()
+        preview_timer = None
+
+    def audition():
+        nonlocal preview_path, preview_timer
+        if preview_path:
+            stop_preview()
+            status.set("已停止试听。")
+            return
+        selected = table.selection()
+        if not selected:
+            return
+        key = selected[0]
+        song = library.get(key) or downloaded.get(key)
+        if song is None:
+            detail()
+            status.set("已打开原谱，可在布谷小调点击「试听」。")
+            return
+        path = None
+        try:
+            with NamedTemporaryFile(suffix=".wav", delete=False) as stream:
+                path = Path(stream.name)
+            duration = write_preview(path, song)
+            winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        except (ValueError, RuntimeError, OSError) as exc:
+            if path:
+                path.unlink(missing_ok=True)
+            messagebox.showerror("试听失败", str(exc), parent=root)
+            return
+        preview_path = path
+        preview_timer = root.after(duration + 100, stop_preview)
+        selection_changed()
+        status.set("试听本地竖笛谱 · 最多播放前 30 秒")
+
+    def update_local_library(name):
+        app.sheets = encore.load(sheet_dir)
+        app.sheet_index = -1
+        app.list_scroll = next((i for i, sheet in enumerate(app.sheets) if sheet["name"] == name), 0)
+        app.cfg["sheet"] = name
+
     def start_download():
         nonlocal download_in_progress
         selected = table.selection()
@@ -382,7 +677,17 @@ def show(app):
                 downloads_dir.mkdir(parents=True, exist_ok=True)
                 filename = download_filename(song)
                 write_atomic(downloads_dir / filename, raw)
-                status.set(f"已保存到「乐谱/布谷小调下载」 · {filename}")
+                downloaded[song_id] = song
+                search()
+                try:
+                    chart = arrangement(song.get("title"), recorder_steps(song))
+                    name = store_arrangement(sheet_dir, chart)
+                    update_local_library(name)
+                except (ValueError, OSError) as exc:
+                    status.set("原始 JSON 已下载，自动入库失败。 " + str(exc))
+                    return
+                status.set(f"已下载并加入「我的乐谱」 · {name}")
+                app._toast("已加入音游 · " + name)
             except OSError as exc:
                 status.set("保存谱面失败。")
                 messagebox.showerror("保存失败", str(exc), parent=root)
@@ -421,14 +726,20 @@ def show(app):
         library.clear()
         library.update(pending)
         search()
+        status.set(f"已打开合集，共 {len(library)} 首。选曲后可以试听或导入所选。")
 
     def choose(songs):
         dialog = tk.Toplevel(root)
         dialog.title("选择要导入的竖笛谱")
         dialog.transient(root)
+        dialog.configure(background=CREAM)
         selected = []
-        listing = tk.Listbox(dialog, width=65, height=16, exportselection=False)
-        listing.pack(fill="both", expand=True)
+        listing = tk.Listbox(dialog, width=55, height=13, exportselection=False,
+                             background=PAPER, foreground=INK, selectbackground=MINT,
+                             selectforeground=TEAL, highlightbackground=LINE,
+                             highlightcolor=TEAL, relief="flat", borderwidth=0,
+                             font=("Microsoft YaHei UI", 10))
+        listing.pack(fill="both", expand=True, padx=16, pady=(16, 10))
         for song in songs:
             listing.insert("end", f"{song.get('title','未命名')}   {song.get('author','')}   {song.get('id','')}")
 
@@ -438,7 +749,8 @@ def show(app):
                 dialog.destroy()
 
         listing.bind("<Double-1>", accept)
-        ttk.Button(dialog, text="导入选中曲目", command=accept).pack(pady=8)
+        ttk.Button(dialog, text="导入选中曲目", command=accept,
+                   style="Catalog.Primary.TButton").pack(pady=(0, 14))
         dialog.grab_set()
         root.wait_window(dialog)
         return selected[0] if selected else None
@@ -446,7 +758,7 @@ def show(app):
     def save(paste=False, song=None):
         try:
             if song is not None:
-                result = convert(json.dumps(song))
+                result = arrangement(song.get("title"), recorder_steps(song))
             elif paste:
                 result = convert(root.clipboard_get(), choose)
             else:
@@ -465,28 +777,11 @@ def show(app):
                     result = convert(path.read_text(encoding="utf-8-sig"), choose)
             if result is None:
                 return
-            title, text = result
-            folder = Path(app._sheet_dir())
-            folder.mkdir(exist_ok=True)
-            for i in range(1, 10000):
-                name = title if i == 1 else f"{title} ({i})"
-                try:
-                    with (folder/(name+".txt")).open("x", encoding="utf-8") as stream:
-                        stream.write(text)
-                    break
-                except FileExistsError:
-                    if (folder/(name+".txt")).read_bytes().replace(b"\r\n", b"\n") == text.encode("utf-8"):
-                        break
-                    continue
-            else:
-                raise ValueError("同名曲目过多")
+            name = store_arrangement(sheet_dir, result)
+            update_local_library(name)
         except (ValueError, OSError, tk.TclError, RecursionError) as exc:
             messagebox.showerror("导入失败", str(exc), parent=root)
             return
-        app.sheets = encore.load(folder)
-        app.sheet_index = -1
-        app.list_scroll = next((i for i,s in enumerate(app.sheets) if s["name"] == name), 0)
-        app.cfg["sheet"] = name
         root.destroy()
         app._toast("已加入音游 · "+name)
 
@@ -495,34 +790,42 @@ def show(app):
         if selected and selected[0] in library:
             save(song=library[selected[0]])
 
-    online_actions = ttk.Frame(panel)
-    online_actions.pack(fill="x", pady=(0, 8))
-    download = ttk.Button(online_actions, text="下载谱面", command=start_download, state="disabled")
-    download.grid(row=0, column=0)
-    source = ttk.Button(online_actions, text="布谷小调 · 查看原谱", command=detail, state="disabled")
-    source.grid(row=0, column=1, padx=5)
-    author_link = ttk.Button(online_actions, command=open_author)
-    author_link.grid(row=0, column=2, sticky="w")
+    source = ttk.Button(details, text="布谷小调 · 查看原谱", command=detail,
+                        state="disabled", style="Catalog.Link.TButton")
+    source.grid(row=0, column=1, padx=(8, 0))
+    author_link = ttk.Button(details, command=open_author, style="Catalog.Link.TButton")
+    author_link.grid(row=0, column=2, padx=(6, 0))
     author_link.grid_remove()
 
-    add = ttk.Button(panel, text="加入曲库", command=add_selected, state="disabled")
-    add.pack(side="left")
-    ttk.Button(panel, text="载入合集", command=connect).pack(side="left", padx=5)
+    download = ttk.Button(song_actions, text="下载并入库", command=start_download,
+                          state="disabled", style="Catalog.Primary.TButton")
+    download.pack(side="right")
+    preview = ttk.Button(song_actions, text="试听", command=audition, width=8,
+                         state="disabled", style="Catalog.Action.TButton")
+    preview.pack(side="right", padx=(0, 8))
+    add = ttk.Button(song_actions, text="导入所选", command=add_selected,
+                     state="disabled", style="Catalog.Action.TButton")
+    add.pack(side="right", padx=(0, 8))
+    for label, action in (("导入 JSON/MIDI", save), ("粘贴 JSON", lambda: save(True)), ("浏览合集", connect)):
+        ttk.Button(import_actions, text=label, command=action,
+                   style="Catalog.Action.TButton").pack(side="left", padx=(0, 8))
     table.bind("<<TreeviewSelect>>", selection_changed)
     query.trace_add("write", search)
     table.bind("<Double-1>", detail)
-    refresh = ttk.Button(panel, text="刷新目录", command=reload_catalog)
-    refresh.pack(side="left")
-    for label, action in [("导入 JSON/MIDI",save),("粘贴 JSON",lambda: save(True)),("返回选曲",root.destroy)]:
-        ttk.Button(panel, text=label, command=action).pack(side="left", padx=5)
+    refresh = ttk.Button(search_bar, text="刷新目录", command=reload_catalog, style="Catalog.Action.TButton")
+    refresh.grid(row=1, column=1)
     try:
         cached = load_catalog_cache()
     except (OSError, ValueError, RecursionError):
         cached = None
     if cached is None:
+        search()
         reload_catalog()
     else:
         rows[:] = cached
         search()
         status.set("已加载本地目录。点击「刷新目录」获取最新曲目。")
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        stop_preview(update_controls=False)

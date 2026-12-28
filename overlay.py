@@ -1158,8 +1158,15 @@ class Overlay:
         return os.path.join(BASE, "乐谱")
 
     def _init_sheets(self):
+        from bugu import restore_downloads
+
+        folder = self._sheet_dir()
         try:
-            self.sheets = encore.load(self._sheet_dir())
+            restore_downloads(folder)
+        except OSError as exc:
+            self._log(f"恢复已下载谱面失败：{exc}")
+        try:
+            self.sheets = encore.load(folder)
         except Exception:
             self.sheets = []
         self._enter_list()
